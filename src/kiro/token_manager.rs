@@ -175,16 +175,106 @@ pub(crate) async fn refresh_token(
 ) -> anyhow::Result<KiroCredentials> {
     validate_refresh_token(credentials)?;
 
-    // 根据 auth_method 选择刷新方式
-    // 如果未指定 auth_method，根据是否有 clientId/clientSecret 自动判断
-    let auth_method = credentials.auth_method.as_deref().unwrap_or_else(|| {
-        if credentials.client_id.is_some() && credentials.client_secret.is_some() {
-            "idc"
-        } else {
-            "social"
-        }
-    });
+    // 根据 auth_method 选择主刷新方式；未显式指定时按 clientId/clientSecret 猜测。
+    let primary = resolve_primary_auth_method(credentials);
 
+    match refresh_with_auth_method(&primary, credentials, config, proxy).await {
+        Ok(creds) => Ok(creds),
+        Err(primary_err) => {
+            // 互备回退：导入源给的 authMethod 并不总能反映 refreshToken 的真实刷新端点
+            // （例如 BuilderId 账号被标成 social，其 token 实际需走 AWS OIDC）。
+            // 主方式命中「端点不匹配」类错误时改走互补端点重试一次，并把真正生效的
+            // auth_method 写回。对限流/5xx 等瞬时错误不回退。
+            match fallback_auth_method(&primary, credentials) {
+                Some(fallback) if is_endpoint_mismatch_error(&primary_err) => {
+                    tracing::warn!(
+                        "Token 以 {} 方式刷新失败（疑似端点不匹配），回退到 {} 重试: {}",
+                        primary,
+                        fallback,
+                        primary_err
+                    );
+                    match refresh_with_auth_method(fallback, credentials, config, proxy).await {
+                        Ok(mut creds) => {
+                            creds.auth_method = Some(fallback.to_string());
+                            tracing::info!(
+                                "Token 回退到 {} 方式刷新成功，auth_method 已修正",
+                                fallback
+                            );
+                            Ok(creds)
+                        }
+                        Err(fallback_err) => Err(anyhow::anyhow!(
+                            "{}（回退到 {} 方式刷新同样失败: {}）",
+                            primary_err,
+                            fallback,
+                            fallback_err
+                        )),
+                    }
+                }
+                _ => Err(primary_err),
+            }
+        }
+    }
+}
+
+/// 解析主刷新方式：优先凭据显式 `auth_method`，否则按是否具备 clientId/clientSecret 猜测。
+fn resolve_primary_auth_method(credentials: &KiroCredentials) -> String {
+    credentials
+        .auth_method
+        .as_deref()
+        .map(|m| m.to_string())
+        .unwrap_or_else(|| {
+            if credentials.client_id.is_some() && credentials.client_secret.is_some() {
+                "idc".to_string()
+            } else {
+                "social".to_string()
+            }
+        })
+}
+
+/// social 与 idc 互为回退候选；external_idp / api_key 不参与回退。
+/// - social → idc：需同时具备 clientId + clientSecret（否则 idc 刷新必然缺参失败）
+/// - idc/builder-id/iam → social：social 刷新只需 refreshToken，可直接尝试
+fn fallback_auth_method(primary: &str, credentials: &KiroCredentials) -> Option<&'static str> {
+    if primary.eq_ignore_ascii_case("external_idp")
+        || primary.eq_ignore_ascii_case("external-idp")
+        || primary.eq_ignore_ascii_case("api_key")
+    {
+        return None;
+    }
+    let is_idc = primary.eq_ignore_ascii_case("idc")
+        || primary.eq_ignore_ascii_case("builder-id")
+        || primary.eq_ignore_ascii_case("iam");
+    if is_idc {
+        Some("social")
+    } else if credentials.client_id.is_some() && credentials.client_secret.is_some() {
+        Some("idc")
+    } else {
+        None
+    }
+}
+
+/// 判断刷新错误是否属于「认证端点不匹配」类（值得切换端点重试），而非限流/服务器
+/// 错误（那类应保持原端点等待恢复，切换端点无益）。
+fn is_endpoint_mismatch_error(err: &anyhow::Error) -> bool {
+    let msg = err.to_string();
+    if msg.contains("429") || msg.contains("限流") || msg.contains("服务器错误") {
+        return false;
+    }
+    msg.contains("400")
+        || msg.contains("401")
+        || msg.contains("invalid_grant")
+        || msg.contains("invalid_client")
+        || msg.contains("invalid_request")
+        || msg.contains("Bad credentials")
+}
+
+/// 按给定认证方式分派到对应的刷新实现。
+async fn refresh_with_auth_method(
+    auth_method: &str,
+    credentials: &KiroCredentials,
+    config: &Config,
+    proxy: Option<&ProxyConfig>,
+) -> anyhow::Result<KiroCredentials> {
     if auth_method.eq_ignore_ascii_case("external_idp")
         || auth_method.eq_ignore_ascii_case("external-idp")
     {
@@ -391,6 +481,66 @@ fn read_region_from_kiro_auth_token() -> Option<String> {
     region
 }
 
+/// 从 IdC `clientId` 内嵌的数据解析出 AWS region。
+///
+/// AWS SSO OIDC `RegisterClient` 返回的 `clientId` 形如
+/// `base64(<随机字节> + "<region>")`，整体 base64 解码后末尾是形如
+/// `eu-central-1` 的可见 ASCII。
+fn region_from_client_id(client_id: &str) -> Option<String> {
+    use base64::Engine;
+
+    let trimmed = client_id.trim().trim_end_matches('=');
+    if trimmed.is_empty() {
+        return None;
+    }
+    // 补齐 base64 填充后整体解码
+    let padded = match trimmed.len() % 4 {
+        0 => trimmed.to_string(),
+        rem => {
+            let mut s = String::with_capacity(trimmed.len() + (4 - rem));
+            s.push_str(trimmed);
+            s.extend(std::iter::repeat_n('=', 4 - rem));
+            s
+        }
+    };
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(padded.as_bytes())
+        .ok()?;
+
+    // 取末尾连续的 region 合法字符 [a-z0-9-]（严格 ASCII，避免误吞前缀随机字节）
+    let mut tail_bytes: Vec<u8> = decoded
+        .iter()
+        .rev()
+        .take_while(|&&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        .copied()
+        .collect();
+    tail_bytes.reverse();
+    let tail: String = tail_bytes.into_iter().map(|b| b as char).collect();
+
+    // 取最长的、形如 AWS region 的后缀（i 从 0 递增，先命中的即最长）
+    (0..tail.len())
+        .map(|i| &tail[i..])
+        .find(|s| is_aws_region(s))
+        .map(|s| s.to_string())
+}
+
+/// 判断字符串是否形如 AWS region，例如 `eu-central-1` / `us-east-1` / `ap-southeast-2`。
+fn is_aws_region(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('-').collect();
+    if parts.len() < 3 {
+        return false;
+    }
+    let first = parts[0];
+    let last = parts[parts.len() - 1];
+    first.len() == 2
+        && first.bytes().all(|b| b.is_ascii_lowercase())
+        && !last.is_empty()
+        && last.bytes().all(|b| b.is_ascii_digit())
+        && parts[1..parts.len() - 1]
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase()))
+}
+
 /// 刷新 IdC Token (AWS SSO OIDC)
 async fn refresh_idc_token(
     credentials: &KiroCredentials,
@@ -409,24 +559,26 @@ async fn refresh_idc_token(
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("IdC 刷新需要 clientSecret"))?;
 
-    // Region 优先级：凭据.auth_region > 凭据.region > config.auth_region > config.region > kiro-auth-token.json.region
-    // 先尝试凭据/配置链，如果最终是默认的 us-east-1 则再看 token 文件
-    let region_from_chain = credentials.effective_auth_region(config);
-    let token_file_region = read_region_from_kiro_auth_token();
-    let region = if let Some(ref file_region) = token_file_region {
-        // 如果凭据/配置链中有显式配置（非默认值），优先使用；否则用 token 文件的 region
-        if credentials.auth_region.is_some()
-            || credentials.region.is_some()
-            || config.auth_region.is_some()
-        {
-            region_from_chain
-        } else {
-            tracing::info!("使用 kiro-auth-token.json 的 region: {}", file_region);
-            file_region.as_str()
-        }
-    } else {
-        region_from_chain
-    };
+    // Region 优先级（IdC token 刷新）：
+    //   凭据.auth_region > 凭据.region > clientId 内嵌 region（IdC 权威来源）
+    //   > config.auth_region > 本机 kiro-auth-token.json > config.region
+    //
+    // clientId 自带其注册区域，导入时即使未显式配置 region，也能避免误用全局默认
+    // region / 本机 IDE 的无关 region，从而避免向错误端点刷新导致的 `400 invalid_request`。
+    let region: String = credentials
+        .auth_region
+        .clone()
+        .or_else(|| credentials.region.clone())
+        .or_else(|| {
+            let r = region_from_client_id(client_id);
+            if let Some(ref reg) = r {
+                tracing::info!("IdC region 由 clientId 解析得到: {}", reg);
+            }
+            r
+        })
+        .or_else(|| config.auth_region.clone())
+        .or_else(read_region_from_kiro_auth_token)
+        .unwrap_or_else(|| config.region.clone());
     let refresh_url = format!("https://oidc.{}.amazonaws.com/token", region);
 
     let client = build_client(proxy, 60, config.tls_backend)?;
@@ -760,6 +912,13 @@ async fn resolve_profile_arn(
     token: &str,
     proxy: Option<&ProxyConfig>,
 ) -> anyhow::Result<String> {
+    // Builder ID（Kiro 个人号）：上游对 ListAvailableProfiles 直接回
+    // `AWS Builder ID is not supported for this operation.`，探测再多区域也拿不到，
+    // 直接用内置的共用 profileArn。
+    if credentials.is_builder_id_identity() && !credentials.is_enterprise_identity() {
+        return Ok(KiroCredentials::BUILDER_ID_PROFILE_ARN.to_string());
+    }
+
     let region_candidates = profile_region_candidates(credentials, config);
 
     if credentials.is_enterprise_identity() && !credentials.is_external_idp() {
@@ -2536,17 +2695,9 @@ impl MultiTokenManager {
         // 5. 设置 ID 并保留用户输入的元数据
         validated_cred.id = Some(new_id);
         validated_cred.priority = new_cred.priority;
-        validated_cred.auth_method = new_cred.auth_method.map(|m| {
-            if m.eq_ignore_ascii_case("builder-id") || m.eq_ignore_ascii_case("iam") {
-                "idc".to_string()
-            } else if m.eq_ignore_ascii_case("external-idp")
-                || m.eq_ignore_ascii_case("externalidp")
-            {
-                "external_idp".to_string()
-            } else {
-                m
-            }
-        });
+        // refresh_token 互备回退成功时会写回真正生效的 auth_method，这里只做规范化，
+        // 不能用原始输入覆盖回退结果。
+        validated_cred.canonicalize_auth_method();
         validated_cred.client_id = new_cred.client_id;
         validated_cred.client_secret = new_cred.client_secret;
         validated_cred.token_endpoint = new_cred.token_endpoint;
@@ -2572,6 +2723,24 @@ impl MultiTokenManager {
         validated_cred.proxy_url = new_cred.proxy_url;
         validated_cred.proxy_username = new_cred.proxy_username;
         validated_cred.proxy_password = new_cred.proxy_password;
+
+        // IdC 账号：刷新 region 未显式配置时，从 clientId 内嵌区域回填并落库，
+        // 让后续 token 刷新命中账号真实区域，而非全局默认 region。
+        if validated_cred.auth_region.is_none() && validated_cred.region.is_none() {
+            if let Some(derived) = validated_cred
+                .client_id
+                .as_deref()
+                .and_then(region_from_client_id)
+            {
+                validated_cred.auth_region = Some(derived);
+            }
+        }
+
+        // Builder ID：数据面强制要求 profileArn，且无法通过 ListAvailableProfiles 查出，
+        // 导入时直接写入内置共用 ARN，避免反代请求 403。
+        if validated_cred.profile_arn.is_none() && validated_cred.is_builder_id_identity() {
+            validated_cred.profile_arn = Some(KiroCredentials::BUILDER_ID_PROFILE_ARN.to_string());
+        }
 
         {
             let mut entries = self.entries.lock();
@@ -3287,6 +3456,92 @@ impl Drop for MultiTokenManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 构造一个内嵌指定 region 的伪 clientId，模拟 AWS SSO OIDC 注册返回的格式。
+    fn fake_client_id(prefix: &[u8], region: &str) -> String {
+        use base64::Engine;
+        let mut bytes = prefix.to_vec();
+        bytes.extend_from_slice(region.as_bytes());
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    #[test]
+    fn test_region_from_client_id_real_sample() {
+        let cid = "X52VTRzp9kzxvffuhM9Q6mV1LWNlbnRyYWwtMQ";
+        assert_eq!(region_from_client_id(cid).as_deref(), Some("eu-central-1"));
+    }
+
+    #[test]
+    fn test_region_from_client_id_common_regions() {
+        for region in ["us-east-1", "eu-central-1", "ap-southeast-2", "eu-west-3"] {
+            let cid = fake_client_id(&[0x01, 0x02, 0xff, 0x80], region);
+            assert_eq!(region_from_client_id(&cid).as_deref(), Some(region));
+        }
+        // 随机前缀末字节恰为小写字母时，仍应取到最长合法 region 后缀
+        let cid = fake_client_id(b"zzzz", "eu-west-3");
+        assert_eq!(region_from_client_id(&cid).as_deref(), Some("eu-west-3"));
+    }
+
+    #[test]
+    fn test_region_from_client_id_invalid() {
+        use base64::Engine;
+        assert_eq!(region_from_client_id(""), None);
+        assert_eq!(region_from_client_id("not-base64-!!!"), None);
+        let cid = base64::engine::general_purpose::STANDARD.encode(b"\x01\x02\x03hello");
+        assert_eq!(region_from_client_id(&cid), None);
+    }
+
+    #[test]
+    fn test_is_aws_region() {
+        assert!(is_aws_region("eu-central-1"));
+        assert!(is_aws_region("us-east-1"));
+        assert!(!is_aws_region("central-1"));
+        assert!(!is_aws_region("eu-central-"));
+        assert!(!is_aws_region("EU-CENTRAL-1"));
+    }
+
+    #[test]
+    fn test_fallback_auth_method() {
+        let mut creds = KiroCredentials::default();
+        assert_eq!(fallback_auth_method("social", &creds), None);
+        creds.client_id = Some("cid".to_string());
+        creds.client_secret = Some("secret".to_string());
+        assert_eq!(fallback_auth_method("social", &creds), Some("idc"));
+
+        let creds = KiroCredentials::default();
+        assert_eq!(fallback_auth_method("idc", &creds), Some("social"));
+        assert_eq!(fallback_auth_method("builder-id", &creds), Some("social"));
+        assert_eq!(fallback_auth_method("external_idp", &creds), None);
+    }
+
+    #[test]
+    fn test_is_endpoint_mismatch_error_classification() {
+        assert!(is_endpoint_mismatch_error(&anyhow::anyhow!(
+            "OAuth 凭证已过期或无效，需要重新认证: 401 {{\"message\":\"Bad credentials\"}}"
+        )));
+        assert!(is_endpoint_mismatch_error(&anyhow::anyhow!(
+            "IdC Token 刷新失败: 400 {{\"error\":\"invalid_grant\"}}"
+        )));
+        assert!(!is_endpoint_mismatch_error(&anyhow::anyhow!(
+            "请求过于频繁，已被限流: 429"
+        )));
+        assert!(!is_endpoint_mismatch_error(&anyhow::anyhow!(
+            "服务器错误，AWS OAuth 服务暂时不可用: 503"
+        )));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_profile_arn_builder_id_uses_builtin_arn() {
+        let creds = KiroCredentials {
+            auth_method: Some("idc".to_string()),
+            kam_provider: Some("BuilderId".to_string()),
+            ..Default::default()
+        };
+        let got = resolve_profile_arn(&creds, &Config::default(), "token", None)
+            .await
+            .unwrap();
+        assert_eq!(got, KiroCredentials::BUILDER_ID_PROFILE_ARN);
+    }
 
     #[test]
     fn test_token_manager_new() {

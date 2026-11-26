@@ -12,6 +12,7 @@ import { Button } from '@/components/ui/button'
 import { useCredentials, useAddCredential, useDeleteCredential } from '@/hooks/use-credentials'
 import { getCredentialBalance, setCredentialDisabled } from '@/api/credentials'
 import { extractMicrosoftIssuerUrl, normalizeExpiresAt, resolveExternalIdpMetadata } from '@/lib/external-idp'
+import { IDC_MISSING_CLIENT_CREDS_MESSAGE, resolveImportAuthMethod } from '@/lib/import-auth-method'
 import { extractErrorMessage } from '@/lib/utils'
 
 interface BatchImportDialogProps {
@@ -301,11 +302,13 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
           const explicitScopes = firstNonEmptyString(cred.scopes, cred.scope)
           const provider = cred.provider || cred.idp
           const exportedRegion = cred.region?.trim() || undefined
-          const isExternalIdp =
-            textIncludesAny(rawAuthMethod, ['external_idp', 'external-idp', 'externalidp']) ||
-            Boolean(explicitTokenEndpoint || inferredIssuerUrl) ||
-            textIncludesAny(provider, ['external', 'microsoft', 'entra', 'azure'])
-          const authMethod = isExternalIdp ? 'external_idp' : clientId && clientSecret ? 'idc' : 'social'
+          const authMethod = resolveImportAuthMethod({
+            rawAuthMethod,
+            provider,
+            clientId,
+            clientSecret,
+            hasExternalIdpHint: Boolean(explicitTokenEndpoint || inferredIssuerUrl),
+          })
           const externalIdpMetadata = authMethod === 'external_idp'
             ? resolveExternalIdpMetadata({
               clientId,
@@ -321,8 +324,8 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
           }
 
           // idc 模式下必须同时提供 clientId 和 clientSecret；external_idp 是 public client，不需要 clientSecret
-          if (authMethod === 'social' && (clientId || clientSecret || explicitTokenEndpoint)) {
-            throw new Error('idc 模式需要同时提供 clientId 和 clientSecret')
+          if (authMethod === 'idc' && (!clientId || !clientSecret)) {
+            throw new Error(IDC_MISSING_CLIENT_CREDS_MESSAGE)
           }
 
           const addedCred = await addCredential({
@@ -331,7 +334,8 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
             authMethod,
             authRegion: cred.authRegion?.trim() || exportedRegion,
             apiRegion: cred.apiRegion?.trim() || exportedRegion,
-            clientId,
+            // Social 模式不传 client 凭据（Google/GitHub 导出可能附带，传了会让后端误判）
+            clientId: authMethod === 'social' ? undefined : clientId,
             clientSecret: authMethod === 'idc' ? clientSecret : undefined,
             tokenEndpoint: authMethod === 'external_idp' ? externalIdpMetadata.tokenEndpoint : undefined,
             issuerUrl: authMethod === 'external_idp' ? externalIdpMetadata.issuerUrl : undefined,
@@ -350,6 +354,9 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
             overageEnabled: cred.overageEnabled,
             overageCapable: cred.overageCapable,
             overageCapabilityRaw: firstNonEmptyString(cred.overageCapabilityRaw),
+            // 保留 provider/idp：后端据此识别 Builder ID 并补上共用 profileArn
+            kamIdp: cred.idp?.trim() || undefined,
+            kamProvider: provider?.trim() || undefined,
           })
 
           addedCredId = addedCred.credentialId

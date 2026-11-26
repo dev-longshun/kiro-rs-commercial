@@ -901,11 +901,17 @@ impl AdminService {
             || msg.contains("refreshToken 重复")
             || msg.contains("凭证已过期或无效")
             || msg.contains("权限不足")
-            || msg.contains("已被限流");
+            || msg.contains("已被限流")
+            // 上游拒绝刷新（400 invalid_grant / invalid_request 等）或缺少刷新参数：
+            // 属于凭据本身的问题，返回 400 并带上上游原文，而不是 500
+            || msg.contains("Token 刷新失败")
+            || msg.contains("刷新需要");
 
         if is_invalid_credential {
             AdminServiceError::InvalidCredential(msg)
-        } else if msg.contains("error trying to connect")
+        } else if msg.contains("服务器错误")
+            || msg.contains("暂时不可用")
+            || msg.contains("error trying to connect")
             || msg.contains("connection")
             || msg.contains("timeout")
         {

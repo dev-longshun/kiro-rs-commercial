@@ -12,6 +12,7 @@ import { Button } from '@/components/ui/button'
 import { useCredentials, useAddCredential, useDeleteCredential } from '@/hooks/use-credentials'
 import { getCredentialBalance, setCredentialDisabled } from '@/api/credentials'
 import { extractMicrosoftIssuerUrl, normalizeExpiresAt, resolveExternalIdpMetadata } from '@/lib/external-idp'
+import { IDC_MISSING_CLIENT_CREDS_MESSAGE, resolveImportAuthMethod } from '@/lib/import-auth-method'
 import { extractErrorMessage } from '@/lib/utils'
 
 interface KamImportDialogProps {
@@ -100,6 +101,12 @@ async function sha256Hex(value: string): Promise<string | null> {
   }
 }
 
+function textIncludesAny(value: string | undefined, keywords: string[]): boolean {
+  if (!value) return false
+  const lower = value.toLowerCase()
+  return keywords.some(keyword => lower.includes(keyword.toLowerCase()))
+}
+
 function firstNonEmptyString(...values: Array<unknown>): string | undefined {
   for (const value of values) {
     if (typeof value === 'string' && value.trim().length > 0) {
@@ -107,12 +114,6 @@ function firstNonEmptyString(...values: Array<unknown>): string | undefined {
     }
   }
   return undefined
-}
-
-function textIncludesAny(value: string | undefined, keywords: string[]): boolean {
-  if (!value) return false
-  const lower = value.toLowerCase()
-  return keywords.some(keyword => lower.includes(keyword.toLowerCase()))
 }
 
 function normalizeKamLabels(account: KamAccount): string[] {
@@ -509,11 +510,13 @@ export function KamImportDialog({ open, onOpenChange }: KamImportDialogProps) {
           const exportedRegion = cred.region?.trim() || undefined
           const exportedAuthRegion = firstNonEmptyString(cred.authRegion, cred.auth_region, exportedRegion)
           const exportedApiRegion = firstNonEmptyString(cred.apiRegion, cred.api_region, exportedRegion)
-          const isExternalIdp =
-            textIncludesAny(rawAuthMethod, ['external_idp', 'external-idp', 'externalidp']) ||
-            Boolean(explicitTokenEndpoint || inferredIssuerUrl) ||
-            textIncludesAny(provider, ['external', 'microsoft', 'entra', 'azure'])
-          const authMethod = isExternalIdp ? 'external_idp' : clientId && clientSecret ? 'idc' : 'social'
+          const authMethod = resolveImportAuthMethod({
+            rawAuthMethod,
+            provider,
+            clientId,
+            clientSecret,
+            hasExternalIdpHint: Boolean(explicitTokenEndpoint || inferredIssuerUrl),
+          })
           const externalIdpMetadata = authMethod === 'external_idp'
             ? resolveExternalIdpMetadata({
               clientId,
@@ -529,8 +532,8 @@ export function KamImportDialog({ open, onOpenChange }: KamImportDialogProps) {
           }
 
           // idc 模式下必须同时提供 clientId 和 clientSecret；external_idp 是 public client，不需要 clientSecret
-          if (authMethod === 'social' && (clientId || clientSecret || explicitTokenEndpoint)) {
-            throw new Error('idc 模式需要同时提供 clientId 和 clientSecret')
+          if (authMethod === 'idc' && (!clientId || !clientSecret)) {
+            throw new Error(IDC_MISSING_CLIENT_CREDS_MESSAGE)
           }
 
           const addedCred = await addCredential({
@@ -539,7 +542,8 @@ export function KamImportDialog({ open, onOpenChange }: KamImportDialogProps) {
             authMethod,
             authRegion: exportedAuthRegion,
             apiRegion: exportedApiRegion,
-            clientId,
+            // Social 模式不传 client 凭据（Google/GitHub 导出可能附带，传了会让后端误判）
+            clientId: authMethod === 'social' ? undefined : clientId,
             clientSecret: authMethod === 'idc' ? clientSecret : undefined,
             tokenEndpoint: authMethod === 'external_idp' ? externalIdpMetadata.tokenEndpoint : undefined,
             issuerUrl: authMethod === 'external_idp' ? externalIdpMetadata.issuerUrl : undefined,

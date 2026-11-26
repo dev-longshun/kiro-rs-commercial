@@ -262,6 +262,17 @@ impl KiroCredentials {
     /// 特殊值：显式不使用代理
     pub const PROXY_DIRECT: &'static str = "direct";
 
+    /// AWS Builder ID（Kiro 个人号）共用的 CodeWhisperer profileArn。
+    ///
+    /// 这个值长得像占位符（`AAAACCCCXXXX`），但它是**真实可用**的 ARN：Builder ID
+    /// 账号全部挂在 AWS 账号 `638616132270` 下共用同一个 profile，真实身份由
+    /// Bearer Token 决定。
+    ///
+    /// Builder ID 无法自行查出该 ARN——上游对 `ListAvailableProfiles` 明确返回
+    /// `AWS Builder ID is not supported for this operation.`，所以只能内置。
+    pub const BUILDER_ID_PROFILE_ARN: &'static str =
+        "arn:aws:codewhisperer:us-east-1:638616132270:profile/AAAACCCCXXXX";
+
     /// 获取默认凭证文件路径
     pub fn default_credentials_path() -> &'static str {
         "credentials.json"
@@ -345,9 +356,20 @@ impl KiroCredentials {
             || option_eq_ignore_ascii_case(&self.account_source, "iam_sso")
     }
 
+    /// 是否为 AWS Builder ID 身份（Kiro 个人号）。
+    ///
+    /// 数据面同样强制要求 profileArn，但它查不到自己的 profile，只能用内置的
+    /// [`Self::BUILDER_ID_PROFILE_ARN`]。
+    pub fn is_builder_id_identity(&self) -> bool {
+        option_eq_ignore_ascii_case(&self.kam_provider, "BuilderId")
+            || option_eq_ignore_ascii_case(&self.kam_idp, "BuilderId")
+            || option_eq_ignore_ascii_case(&self.account_source, "builder_id")
+    }
+
     /// 是否需要在运行前解析 profileArn。
     pub fn needs_profile_arn_resolution(&self) -> bool {
-        self.profile_arn.is_none() && self.is_enterprise_identity()
+        self.profile_arn.is_none()
+            && (self.is_enterprise_identity() || self.is_builder_id_identity())
     }
 
     /// 获取有效的代理配置
@@ -498,6 +520,22 @@ mod tests {
 
         assert!(creds.is_enterprise_identity());
         assert!(creds.needs_profile_arn_resolution());
+    }
+
+    #[test]
+    fn test_builder_id_needs_profile_arn_resolution() {
+        let mut creds = KiroCredentials {
+            auth_method: Some("idc".to_string()),
+            kam_provider: Some("BuilderId".to_string()),
+            ..Default::default()
+        };
+
+        assert!(creds.is_builder_id_identity());
+        assert!(!creds.is_enterprise_identity());
+        assert!(creds.needs_profile_arn_resolution());
+
+        creds.profile_arn = Some(KiroCredentials::BUILDER_ID_PROFILE_ARN.to_string());
+        assert!(!creds.needs_profile_arn_resolution());
     }
 
     #[test]
